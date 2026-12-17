@@ -227,6 +227,47 @@ macro_rules! webview_getter {
   }};
 }
 
+/// Runs a task on the OS main thread for a host that owns the event loop.
+pub type MainThreadHandoff = fn(Box<dyn FnOnce() + Send>);
+
+static WINDOWS_WITHOUT_WEBVIEW: AtomicBool = AtomicBool::new(false);
+
+/// Creates later windows without their `WKWebView`, for embedders that draw
+/// their own webviews and use Tauri windows only as command dispatch targets.
+pub fn set_windows_without_webview() {
+  WINDOWS_WITHOUT_WEBVIEW.store(true, Ordering::SeqCst);
+}
+
+static MAIN_THREAD_HANDOFF: std::sync::OnceLock<MainThreadHandoff> = std::sync::OnceLock::new();
+
+/// Delivers off-main-thread messages through `handoff` instead of the tao event
+/// loop, for embedders that never run that loop. Only the first call applies.
+pub fn set_main_thread_handoff(handoff: MainThreadHandoff) {
+  let _ = MAIN_THREAD_HANDOFF.set(handoff);
+}
+
+struct HostDelivery<T: UserEvent> {
+  context: Context<T>,
+  message: Message<T>,
+}
+
+// SAFETY: the message would cross the same thread boundary through the tao
+// event loop proxy, and the context is already `Send`.
+unsafe impl<T: UserEvent> Send for HostDelivery<T> {}
+
+impl<T: UserEvent> HostDelivery<T> {
+  fn run(self) {
+    handle_user_message(
+      &self.context.main_thread.window_target,
+      self.message,
+      UserMessageContext {
+        window_id_map: &self.context.window_id_map,
+        windows: &self.context.main_thread.windows,
+      },
+    );
+  }
+}
+
 #[derive(Clone)]
 pub struct Context<T: UserEvent> {
   pub window_id_map: WindowIdStore,
@@ -266,6 +307,13 @@ impl<T: UserEvent> Context<T> {
           windows: &self.main_thread.windows,
         },
       );
+      Ok(())
+    } else if let Some(handoff) = MAIN_THREAD_HANDOFF.get() {
+      let delivery = HostDelivery {
+        context: self.clone(),
+        message,
+      };
+      handoff(Box::new(move || delivery.run()));
       Ok(())
     } else {
       self
@@ -4601,7 +4649,7 @@ fn create_window<T: UserEvent, F: Fn(RawWindow) + Send + 'static>(
   #[cfg(not(feature = "unstable"))]
   let has_children = false;
 
-  if let Some(webview) = webview {
+  if let Some(webview) = webview.filter(|_| !WINDOWS_WITHOUT_WEBVIEW.load(Ordering::SeqCst)) {
     webviews.push(create_webview(
       #[cfg(feature = "unstable")]
       WebviewKind::WindowChild,
